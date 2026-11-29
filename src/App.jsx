@@ -1310,7 +1310,7 @@ export default function App() {
     return false;
   };
 
-  const handlePay=async(method,cashAmt,cardAmt,tipAmt)=>{
+  const handlePay=async(method,cashAmt,cardAmt,tipAmt,wallet)=>{
     if(isPaying)return;
     const lastPay=lastPayRef.current[selTable];
     if(lastPay&&Date.now()-lastPay<8000)return;
@@ -1321,7 +1321,14 @@ export default function App() {
     // Mismo id en cada intento: si hay que reintentar, la venta no se duplica (upsert por id).
     const orderId=payAttemptRef.current[tId]||(payAttemptRef.current[tId]=`ord_${Date.now()}`);
     try{
-      const o={id:orderId,table_num:tId,store_id:store,store_name:storeObj?.name||"",employee:employee.name,employee_id:employee.id,items:[...snap.items],comensales:snap.comensales,mode:snap.mode,subtotal:total,subtotal_before_disc:subtotalBeforeDisc,discount_label:discLabel||null,discount_pct:discount?(discount.amount!=null?(subtotalBeforeDisc?discAmount/subtotalBeforeDisc:0):discount.pct):0,method,cash_amt:cashAmt||0,card_amt:cardAmt||0,tip:tipAmt||0,timestamp:nowISO()};
+      // 0) Wallet: se cobra primero. Idempotente por orderId: si luego falla guardar la venta, el reintento no cobra doble.
+      let walletFolio=null,walletAmt=0;
+      if(wallet){
+        const w=await studioCobrar(wallet.ticket,wallet.amt,orderId,store,employee.name);
+        if(!w||w.ok===false)throw Object.assign(new Error(WERR[w&&w.error]||"No se pudo cobrar con la wallet"),{wallet:true});
+        walletFolio=String(w.folio??"");walletAmt=Number(w.cobrado??wallet.amt);
+      }
+      const o={id:orderId,table_num:tId,store_id:store,store_name:storeObj?.name||"",employee:employee.name,employee_id:employee.id,items:[...snap.items],comensales:snap.comensales,mode:snap.mode,subtotal:total,subtotal_before_disc:subtotalBeforeDisc,discount_label:discLabel||null,discount_pct:discount?(discount.amount!=null?(subtotalBeforeDisc?discAmount/subtotalBeforeDisc:0):discount.pct):0,method,cash_amt:cashAmt||0,card_amt:cardAmt||0,wallet_amt:walletAmt,wallet_folio:walletFolio,tip:tipAmt||0,timestamp:nowISO()};
       // 1) Guardar la venta y CONFIRMAR. Si falla, la cuenta sigue abierta y se puede reintentar.
       await sb.upsertStrict("closed_orders",o);
       // 2) Venta guardada = cuenta cobrada. Se quita del carrito y la mesa se marca COBRADA.
@@ -1344,7 +1351,8 @@ export default function App() {
       // 3) Borrar la cuenta abierta del servidor (con reintentos en segundo plano).
       removeOpenOrder(tId);
     }catch(err){
-      alert("No se pudo guardar el cobro. La cuenta sigue abierta: revisa la conexión e intenta de nuevo.");
+      alert(err&&err.wallet?`Wallet: ${err.message}. La cuenta sigue abierta.`:err&&err.code&&WERR[err.code]?`Wallet: ${err.message}. La cuenta sigue abierta.`:"No se pudo guardar el cobro. La cuenta sigue abierta: revisa la conexión e intenta de nuevo.");
+      if(err&&(err.code==="saldo_insuficiente"||err.code==="qr_vencido"||err.code==="qr_invalido"||err.wallet)){delete payAttemptRef.current[tId];}
       delete lastPayRef.current[tId];
     }finally{setIsPaying(false);}
   };
@@ -1384,7 +1392,7 @@ export default function App() {
   const exportCSV = (period) => {
     const ords = filterO("all", period, isSuperAdmin ? rStore : store||"all");
     if(ords.length===0){alert("No hay ventas en este período");return;}
-    const headers = ["Fecha","Hora","Tienda","Mesa","Empleado","Items","Subtotal","Descuento","Total","Método","Efectivo","Tarjeta","Propina","Modo"];
+    const headers = ["Fecha","Hora","Tienda","Mesa","Empleado","Items","Subtotal","Descuento","Total","Método","Efectivo","Tarjeta","Wallet","Propina","Modo"];
     const rows = ords.map(o=>{
       const d = new Date(fixTS(o.timestamp));
       const fecha = dayKey(d);
@@ -1403,6 +1411,7 @@ export default function App() {
         o.method||"",
         (o.cash_amt||0).toFixed(0),
         (o.card_amt||0).toFixed(0),
+        (o.wallet_amt||0).toFixed(0),
         (o.tip||0).toFixed(0),
         o.mode==="takeout"?"Para llevar":"Salón",
       ].join(",");
@@ -1478,6 +1487,7 @@ export default function App() {
   });
   const shiftCash=shiftOrds.filter(o=>o.method==="cash"||o.method==="mix").reduce((s,o)=>s+(o.cash_amt||0),0);
   const shiftCard=shiftOrds.filter(o=>o.method==="card"||o.method==="mix").reduce((s,o)=>s+(o.card_amt||0),0);
+  const shiftWallet=shiftOrds.reduce((s,o)=>s+(o.wallet_amt||0),0);
   const shiftTips=shiftOrds.reduce((s,o)=>s+(o.tip||0),0);
   const todayCashIn=cashLog.filter(e=>e.type==="income"&&dayKey(new Date(e.timestamp))===today).reduce((s,e)=>s+e.amount,0);
   const todayCashOut=cashLog.filter(e=>e.type==="expense"&&dayKey(new Date(e.timestamp))===today&&e.approved).reduce((s,e)=>s+e.amount,0);
@@ -1635,7 +1645,7 @@ export default function App() {
                           paidFlash[t.id]?(
                             <>
                               <span className="paid-tag">✅ COBRADA</span>
-                              <span className="tc-total" style={{color:"var(--paid)"}}>{fmt(paidFlash[t.id].total)} · {paidFlash[t.id].method==="cash"?"efectivo":paidFlash[t.id].method==="card"?"tarjeta":"mixto"}</span>
+                              <span className="tc-total" style={{color:"var(--paid)"}}>{fmt(paidFlash[t.id].total)} · {paidFlash[t.id].method==="cash"?"efectivo":paidFlash[t.id].method==="card"?"tarjeta":paidFlash[t.id].method==="wallet"?"wallet":"mixto"}</span>
                             </>
                           ):<span style={{fontSize:11,color:"var(--mu)"}}>Vacía — toca para abrir</span>
                         )}
@@ -1816,7 +1826,7 @@ export default function App() {
                   <div className="oitems">
                     {(!cur.items||cur.items.length===0)?(
                       paidFlash[selTable]?(
-                        <div className="paid-banner"><div className="pb-icon">✅</div><div className="pb-title">CUENTA COBRADA</div><div className="pb-total">{fmt(paidFlash[selTable].total)}</div><div className="pb-items">{(paidFlash[selTable].items||[]).map(i=><div key={i.lineId} className="pb-item"><span>✓ {i.qty}× {i.name}</span><span>{fmt(i.price*i.qty)}</span></div>)}</div><div className="pb-sub">{paidFlash[selTable].method==="cash"?"Efectivo":paidFlash[selTable].method==="card"?"Tarjeta":"Pago mixto"} · la cuenta ya se cerró y se borró</div><div className="pb-bar"><span/></div><div className="pb-hint">Mesa lista para una cuenta nueva</div></div>
+                        <div className="paid-banner"><div className="pb-icon">✅</div><div className="pb-title">CUENTA COBRADA</div><div className="pb-total">{fmt(paidFlash[selTable].total)}</div><div className="pb-items">{(paidFlash[selTable].items||[]).map(i=><div key={i.lineId} className="pb-item"><span>✓ {i.qty}× {i.name}</span><span>{fmt(i.price*i.qty)}</span></div>)}</div><div className="pb-sub">{paidFlash[selTable].method==="cash"?"Efectivo":paidFlash[selTable].method==="card"?"Tarjeta":paidFlash[selTable].method==="wallet"?"Wallet":"Pago mixto"} · la cuenta ya se cerró y se borró</div><div className="pb-bar"><span/></div><div className="pb-hint">Mesa lista para una cuenta nueva</div></div>
                       ):<div className="oempty"><div className="oeicon">☕</div><div className="oetext">sin pedido</div></div>
                     ):(
                       <>
@@ -1882,6 +1892,7 @@ export default function App() {
                       <div className="pgrid">
                         <button className="pbtn cash" disabled={!cur.items||cur.items.length===0} onClick={()=>{setModal("pay");setMdata({method:"cash"});}}>💵 Efectivo</button>
                         <button className="pbtn card" disabled={!cur.items||cur.items.length===0} onClick={()=>{setModal("pay");setMdata({method:"card"});}}>💳 Tarjeta</button>
+                        <button className="pbtn mix" disabled={!cur.items||cur.items.length===0} onClick={()=>{setModal("wallet");setMdata({});}}>👛 Wallet</button>
                         <button className="pbtn mix" disabled={!cur.items||cur.items.length===0} onClick={()=>{setModal("mix");setMdata({});}}>⚡ Combinado</button>
                       </div>
                     )}
@@ -2025,7 +2036,7 @@ export default function App() {
                     <div className="oitems">
                       {(!cur.items||cur.items.length===0)?(
                         paidFlash[selTable]?(
-                        <div className="paid-banner"><div className="pb-icon">✅</div><div className="pb-title">CUENTA COBRADA</div><div className="pb-total">{fmt(paidFlash[selTable].total)}</div><div className="pb-items">{(paidFlash[selTable].items||[]).map(i=><div key={i.lineId} className="pb-item"><span>✓ {i.qty}× {i.name}</span><span>{fmt(i.price*i.qty)}</span></div>)}</div><div className="pb-sub">{paidFlash[selTable].method==="cash"?"Efectivo":paidFlash[selTable].method==="card"?"Tarjeta":"Pago mixto"} · la cuenta ya se cerró y se borró</div><div className="pb-bar"><span/></div><div className="pb-hint">Mesa lista para una cuenta nueva</div></div>
+                        <div className="paid-banner"><div className="pb-icon">✅</div><div className="pb-title">CUENTA COBRADA</div><div className="pb-total">{fmt(paidFlash[selTable].total)}</div><div className="pb-items">{(paidFlash[selTable].items||[]).map(i=><div key={i.lineId} className="pb-item"><span>✓ {i.qty}× {i.name}</span><span>{fmt(i.price*i.qty)}</span></div>)}</div><div className="pb-sub">{paidFlash[selTable].method==="cash"?"Efectivo":paidFlash[selTable].method==="card"?"Tarjeta":paidFlash[selTable].method==="wallet"?"Wallet":"Pago mixto"} · la cuenta ya se cerró y se borró</div><div className="pb-bar"><span/></div><div className="pb-hint">Mesa lista para una cuenta nueva</div></div>
                       ):<div className="oempty"><div className="oeicon">☕</div><div className="oetext">sin pedido</div></div>
                       ):(
                         <>
@@ -2091,6 +2102,7 @@ export default function App() {
                         <div className="pgrid">
                           <button className="pbtn cash" disabled={!cur.items||cur.items.length===0} onClick={()=>{setModal("pay");setMdata({method:"cash"});}}>💵 Efectivo</button>
                           <button className="pbtn card" disabled={!cur.items||cur.items.length===0} onClick={()=>{setModal("pay");setMdata({method:"card"});}}>💳 Tarjeta</button>
+                          <button className="pbtn mix" disabled={!cur.items||cur.items.length===0} onClick={()=>{setModal("wallet");setMdata({});}}>👛 Wallet</button>
                           <button className="pbtn mix" disabled={!cur.items||cur.items.length===0} onClick={()=>{setModal("mix");setMdata({});}}>⚡ Combinado</button>
                         </div>
                       )}
@@ -2211,6 +2223,7 @@ export default function App() {
               <div className="corte-row"><span style={{fontSize:13,color:"var(--mu)"}}>Total ventas</span><span style={{fontFamily:"DM Mono",color:"var(--ac)"}}>{fmt(shiftOrds.reduce((s,o)=>s+o.subtotal,0))}</span></div>
               <div className="corte-row"><span style={{fontSize:13,color:"var(--mu)"}}>💵 Efectivo</span><span style={{fontFamily:"DM Mono",color:"var(--ac2)"}}>{fmt(shiftCash)}</span></div>
               <div className="corte-row"><span style={{fontSize:13,color:"var(--mu)"}}>💳 Tarjeta</span><span style={{fontFamily:"DM Mono",color:"var(--ac3)"}}>{fmt(shiftCard)}</span></div>
+              {shiftWallet>0&&<div className="corte-row"><span style={{fontSize:13,color:"var(--mu)"}}>👛 Wallet (no es efectivo)</span><span style={{fontFamily:"DM Mono",color:"var(--ac)"}}>{fmt(shiftWallet)}</span></div>}
               <div className="corte-row"><span style={{fontSize:13,color:"var(--mu)"}}>🤝 Propinas</span><span style={{fontFamily:"DM Mono",color:"var(--ac2)"}}>{fmt(shiftTips)}</span></div>
               <div className="corte-row"><span style={{fontSize:13,color:"var(--mu)"}}>📥 Ingresos</span><span style={{fontFamily:"DM Mono",color:"var(--ac2)"}}>{fmt(todayCashIn)}</span></div>
               <div className="corte-row"><span style={{fontSize:13,color:"var(--mu)"}}>📤 Egresos</span><span style={{fontFamily:"DM Mono",color:"var(--err)"}}>−{fmt(todayCashOut)}</span></div>
@@ -2446,7 +2459,7 @@ export default function App() {
                     <span style={{fontFamily:"DM Mono",fontSize:11,color:"var(--mu)"}}>{new Date(fixTS(o.timestamp)).toLocaleTimeString("es-MX",{timeZone:TZ,hour:"2-digit",minute:"2-digit"})}</span>
                     <div><div style={{fontSize:12}}>Mesa {o.table_num} {o.mode==="takeout"?"🛍":""}</div><div style={{fontSize:10,color:"var(--mu)"}}>{o.employee}{isSuperAdmin&&o.store_name?` · ${o.store_name}`:""}</div></div>
                     <span style={{fontFamily:"DM Mono",fontSize:11}}>{(o.items||[]).reduce((s,i)=>s+i.qty,0)}</span>
-                    <span className={`ptag ${o.method}`}>{o.method==="cash"?"💵":o.method==="card"?"💳":"⚡"}</span>
+                    <span className={`ptag ${o.method}`}>{o.method==="cash"?"💵":o.method==="card"?"💳":o.method==="wallet"?"👛":"⚡"}</span>
                     <span style={{fontFamily:"DM Mono",fontSize:11,color:"var(--ac2)"}}>{fmt(o.tip||0)}</span>
                     <span style={{fontFamily:"DM Mono",fontSize:13,color:"var(--ac)"}}>{fmt(o.subtotal)}</span>
                   </div>
@@ -2693,6 +2706,7 @@ export default function App() {
       )}
 
       {modal==="pay"&&<PayModal method={mdata.method} subtotal={total} isPaying={isPaying} onConfirm={(c,k,t)=>handlePay(mdata.method,c,k,t)} onClose={()=>setModal(null)}/>}
+      {modal==="wallet"&&<WalletModal subtotal={total} store={store} isPaying={isPaying} onConfirm={(w,resto,t)=>{const rest=Math.round((total-w.amt)*100)/100;handlePay(rest>0?"mix":"wallet",resto==="cash"?rest:0,resto==="card"?rest:0,t,w);}} onClose={()=>setModal(null)}/>}
       {modal==="mix"&&<MixModal subtotal={total} isPaying={isPaying} onConfirm={(c,k,t)=>handlePay("mix",c,k,t)} onClose={()=>setModal(null)}/>}
 
       {modal==="success"&&(
@@ -2703,7 +2717,7 @@ export default function App() {
             <h2 style={{color:"var(--paid)"}}>COBRADA</h2>
             <p className="msub">Mesa {mdata.order?.table_num} · {fmt(mdata.order?.subtotal||0)}</p>
             {mdata.order?.discount_label&&<div className="mrow2"><span className="mlbl">Descuento</span><span className="mval" style={{color:"var(--warn)"}}>{mdata.order.discount_label}</span></div>}
-            <div className="mrow2"><span className="mlbl">Método</span><span className="mval">{mdata.order?.method}</span></div>
+            <div className="mrow2"><span className="mlbl">Método</span><span className="mval">{({cash:"Efectivo",card:"Tarjeta",wallet:"Wallet",mix:"Combinado"})[mdata.order?.method]||mdata.order?.method}{mdata.order?.wallet_amt>0&&mdata.order?.method==="mix"?` (wallet ${fmt(mdata.order.wallet_amt)})`:""}</span></div>
             {mdata.order?.tip>0&&<div className="mrow2"><span className="mlbl">Propina</span><span className="mval" style={{color:"var(--ac2)"}}>{fmt(mdata.order.tip)}</span></div>}
             <div style={{background:"var(--sf2)",borderRadius:10,padding:"11px 14px",width:"100%"}}>
               <div style={{fontSize:10,color:"var(--mu)",marginBottom:3,fontFamily:"DM Mono",textTransform:"uppercase",letterSpacing:".1em"}}>Bono acumulado hoy</div>
@@ -2898,6 +2912,115 @@ function CustomizeModal({item,onAdd,onClose}){
         {item.hasCocktailExtras&&<><span className="ssep">Extras</span><div style={{display:"flex",flexDirection:"column",gap:5}}>{COCKTAIL_EXTRAS.map(ex=>{const sel=extras.find(e=>e.id===ex.id);return<div key={ex.id} className={`ckrow ${sel?"sel":""}`} onClick={()=>toggle(ex)}><div className="ckbox">{sel?"✓":""}</div><span className="cklbl">{ex.label}</span><span className="ckprice">+{fmt(ex.price)}</span></div>;})}</div></>}
         <div className="mrow2"><span className="mlbl">Total</span><span className="mval big">{fmt(finalPrice)}</span></div>
         <div className="mbtns"><button className="mb" onClick={onClose}>Cancelar</button><button className="mb p" onClick={()=>onAdd({...item,name:vLabel?`${item.name} (${vLabel})`:item.name,variant:vLabel,isFlatWhite:variant==="flat"||item.isFlatWhite,price:finalPrice,isCold:cold||item.isCold,cold,size,milk:milk&&milk!=="entera"?MILK_OPTIONS.find(m=>m.id===milk)?.label:null,extras})} disabled={!canAdd}>{canAdd?`Agregar ${fmt(finalPrice)}`:(item.variants&&variant===null?"Elige el tipo de café":"Elige tamaño")}</button></div>
+      </div>
+    </div>
+  );
+}
+
+
+// ═══════════════════════════════════════════════════════
+//  WALLET (Che Che Studio): la wallet como medio de pago
+// ═══════════════════════════════════════════════════════
+const STUDIO_URL = "https://ikgfbnkicnmdgkrpesni.supabase.co";
+const STUDIO_KEY = "sb_publishable_ys6jme3JTYlKuCFJAqAIlg_I0hMCSba";
+const studioTok = () => { try { return localStorage.getItem("studio_caja_tok") || ""; } catch { return ""; } };
+const studioSetTok = (t) => { try { t ? localStorage.setItem("studio_caja_tok", t) : localStorage.removeItem("studio_caja_tok"); } catch {} };
+const WERR = {qr_invalido:"Ese QR no es de la wallet",qr_vencido:"El QR venció. Pide que lo abran de nuevo",saldo_insuficiente:"Saldo insuficiente",sucursal_no_coincide:"Esta caja es de otra sucursal",importe_invalido:"Importe no válido (máximo $5,000)",cuenta_no_activa:"La cuenta de la clienta no está activa",sesion_invalida:"La caja se desconectó. Vuelve a conectarla",sin_permiso:"Esta caja no tiene permiso",ref_anulada:"Ese cobro ya fue anulado"};
+async function studioRpc(fn,args){
+  let r;
+  try{r=await fetch(`${STUDIO_URL}/rest/v1/rpc/${fn}`,{method:"POST",headers:{"apikey":STUDIO_KEY,"Content-Type":"application/json"},body:JSON.stringify(args)});}
+  catch{const e=new Error("Sin conexión con la wallet");e.code="red";throw e;}
+  let j=null;try{j=await r.json();}catch{}
+  if(!r.ok){const m=(j&&(j.message||j.error))||"error";const e=new Error(WERR[m]||m);e.code=m;throw e;}
+  return j;
+}
+const studioCobrar=(ticket,monto,ref,sucursal,empleado)=>studioRpc("studio_pos_cobrar",{p_token:studioTok(),p_qr:ticket,p_monto:monto,p_ref_pos:ref,p_sucursal:sucursal,p_empleado:empleado||null,p_es_bebida:false});
+
+function WalletModal({subtotal,store,onConfirm,onClose,isPaying=false}){
+  const [paso,setPaso]=useState(studioTok()?"scan":"login");
+  const [usr,setUsr]=useState(`caja-${store}`);const [pw,setPw]=useState("");
+  const [err,setErr]=useState("");const [busy,setBusy]=useState(false);
+  const [cli,setCli]=useState(null);const [resto,setResto]=useState("cash");
+  const [tip,setTip]=useState(0);const [customTip,setCustomTip]=useState("");const [code,setCode]=useState("");
+  const scanner=useRef(null);
+  const tipAmt=customTip?parseFloat(customTip)||0:subtotal*tip;
+  const saldo=cli?Number(cli.saldo)||0:0;
+  const wAmt=cli?Math.min(saldo,subtotal):0;
+  const falta=Math.round((subtotal-wAmt)*100)/100;
+  const stop=async()=>{try{if(scanner.current){await scanner.current.stop();scanner.current.clear();}}catch{}scanner.current=null;};
+  const leer=async(qr)=>{
+    setBusy(true);setErr("");
+    try{
+      const r=await studioRpc("studio_ver_alumna",{p_token:studioTok(),p_qr:qr});
+      if(!r||r.ok===false)throw Object.assign(new Error(WERR[r&&r.error]||"No se pudo leer"),{code:r&&r.error});
+      await stop();setCli(r);setPaso("cobro");
+    }catch(e){
+      if(e.code==="sesion_invalida"){studioSetTok("");setPaso("login");}
+      setErr(e.message);
+    }finally{setBusy(false);}
+  };
+  useEffect(()=>{
+    if(paso!=="scan")return;
+    let vivo=true;
+    (async()=>{
+      try{
+        const {Html5Qrcode}=await import("html5-qrcode");
+        if(!vivo)return;
+        const sc=new Html5Qrcode("wallet-reader");scanner.current=sc;
+        let leyendo=false;
+        await sc.start({facingMode:"environment"},{fps:10,qrbox:{width:230,height:230}},(txt)=>{if(leyendo)return;leyendo=true;leer(txt).finally(()=>{leyendo=false;});},()=>{});
+      }catch{setErr("No se pudo abrir la cámara. Revisa el permiso del navegador o pega el código abajo.");}
+    })();
+    return()=>{vivo=false;stop();};
+  },[paso]);// eslint-disable-line
+  const entrar=async()=>{
+    setBusy(true);setErr("");
+    try{
+      const r=await studioRpc("studio_login_caja",{p_usuario:usr.trim(),p_password:pw});
+      if(!r||!r.ok)throw new Error("Usuario o contraseña incorrectos");
+      if(r.sucursal!==store)throw new Error("Esa caja es de otra sucursal");
+      studioSetTok(r.token);setPw("");setPaso("scan");
+    }catch(e){setErr(e.message);}finally{setBusy(false);}
+  };
+  const cerrar=()=>{stop();onClose();};
+  const confirmar=()=>{
+    if(wAmt<=0){setErr("La wallet no tiene saldo");return;}
+    onConfirm({ticket:cli.ticket,nombre:cli.nombre,amt:wAmt},falta>0?resto:null,tipAmt);
+  };
+  return(
+    <div className="ov" onClick={cerrar}>
+      <div className="mod" onClick={e=>e.stopPropagation()}>
+        <div className="mdrag"/>
+        <h2>👛 Wallet Che Che</h2>
+        <div className="mrow2"><span className="mlbl">Total</span><span className="mval big">{fmt(subtotal)}</span></div>
+        {paso==="login"&&<>
+          <p className="msub">Conecta esta caja una sola vez. Pide la contraseña al administrador.</p>
+          <span className="mlabel2">Usuario de la caja</span><input className="minput" value={usr} onChange={e=>setUsr(e.target.value)} autoCapitalize="none"/>
+          <span className="mlabel2">Contraseña</span><input className="minput" type="password" value={pw} onChange={e=>setPw(e.target.value)} autoComplete="off"/>
+          {err&&<div className="mrow2"><span className="mlbl" style={{color:"var(--err)"}}>{err}</span></div>}
+          <div className="mbtns"><button className="mb" onClick={cerrar}>Cancelar</button><button className="mb p" disabled={busy||!pw} onClick={entrar}>{busy?"Conectando…":"Conectar caja"}</button></div>
+        </>}
+        {paso==="scan"&&<>
+          <p className="msub">Pide a la clienta que abra su QR en la wallet y escanéalo con la cámara.</p>
+          <div id="wallet-reader" style={{width:"100%",minHeight:240,borderRadius:12,overflow:"hidden",background:"#000"}}/>
+          {err&&<div className="mrow2"><span className="mlbl" style={{color:"var(--err)"}}>{err}</span></div>}
+          <input className="minput" placeholder="O pega el código del QR" value={code} onChange={e=>setCode(e.target.value)} style={{marginTop:8}}/>
+          <div className="mbtns"><button className="mb" onClick={cerrar}>Cancelar</button>{code&&<button className="mb p" disabled={busy} onClick={()=>leer(code.trim())}>Leer</button>}</div>
+          <p className="msub" style={{textAlign:"center",marginTop:6}}><button className="mb" style={{padding:"4px 10px",fontSize:11}} onClick={()=>{studioSetTok("");setPaso("login");}}>Desconectar esta caja</button></p>
+        </>}
+        {paso==="cobro"&&cli&&<>
+          <div className="mrow2"><span className="mlbl">Clienta</span><span className="mval">{cli.nombre}</span></div>
+          <div className="mrow2"><span className="mlbl">Saldo en wallet</span><span className="mval" style={{color:"var(--ac2)"}}>{fmt(saldo)}</span></div>
+          <div className="mrow2"><span className="mlbl">Se cobra de la wallet</span><span className="mval big">{fmt(wAmt)}</span></div>
+          {falta>0&&<>
+            <div className="mrow2"><span className="mlbl" style={{color:"var(--err)"}}>Faltan {fmt(falta)}. Cobra el resto con:</span></div>
+            <div className="ogrid"><button className={`obtn ${resto==="cash"?"sel":""}`} onClick={()=>setResto("cash")}><span className="oblbl">💵 Efectivo</span></button><button className={`obtn ${resto==="card"?"sel":""}`} onClick={()=>setResto("card")}><span className="oblbl">💳 Tarjeta</span></button></div>
+          </>}
+          <span className="mlabel2">Propina (no sale de la wallet)</span>
+          <div className="tip-row">{[0,.10,.15,.20].map(p=><button key={p} className={`tip-chip ${tip===p&&!customTip?"sel":""}`} onClick={()=>{setTip(p);setCustomTip("");}}>{p===0?"Sin propina":`${p*100}% · ${fmt(subtotal*p)}`}</button>)}</div>
+          {err&&<div className="mrow2"><span className="mlbl" style={{color:"var(--err)"}}>{err}</span></div>}
+          <div className="mbtns"><button className="mb" onClick={()=>{setCli(null);setErr("");setPaso("scan");}}>Otra clienta</button><button className="mb p" disabled={isPaying||wAmt<=0} onClick={confirmar}>{isPaying?"Cobrando…":`Cobrar ${fmt(wAmt)}`}</button></div>
+        </>}
       </div>
     </div>
   );
